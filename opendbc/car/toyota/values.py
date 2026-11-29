@@ -63,6 +63,7 @@ class ToyotaFlags(IntFlag):
   HYBRID = 1
   HAS_BSM = 2  # blind spot monitoring
   DISABLE_RADAR = 4
+  ZSS = 4096
 
   # Static flags
   TSS2 = 8
