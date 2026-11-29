@@ -20,6 +20,9 @@ TEMP_STEER_FAULTS = (0, 9, 11, 21, 25)
 # - lka/lta msg drop out: 3 (recoverable)
 # - prolonged high driver torque: 17 (permanent)
 PERM_STEER_FAULTS = (3, 17)
+ZSS_MAX_AGE_NS = 100_000_000
+ZSS_MAX_ANGLE_ERROR = 4.0
+ZSS_MAX_MISMATCHES = 10
 
 
 class CarState(CarStateBase):
@@ -40,6 +43,9 @@ class CarState(CarStateBase):
     # Need to apply an offset as soon as the steering angle measurements are both received
     self.accurate_steer_angle_seen = False
     self.angle_offset = FirstOrderFilter(None, 60.0, DT_CTRL, initialized=False)
+    self.zss_angle_offset = None
+    self.zss_mismatches = 0
+    self.cruise_active_previous = False
 
     self.lkas_button = 0
     self.distance_button = 0
@@ -94,13 +100,16 @@ class CarState(CarStateBase):
 
     ret.steeringAngleDeg = cp.vl["STEER_ANGLE_SENSOR"]["STEER_ANGLE"] + cp.vl["STEER_ANGLE_SENSOR"]["STEER_FRACTION"]
     ret.steeringRateDeg = cp.vl["STEER_ANGLE_SENSOR"]["STEER_RATE"]
+    ret.cruiseState.enabled = bool(cp.vl["PCM_CRUISE"]["CRUISE_ACTIVE"])
     torque_sensor_angle_deg = cp.vl["STEER_TORQUE_SENSOR"]["STEER_ANGLE"]
 
     # On some cars, the angle measurement is non-zero while initializing
     if abs(torque_sensor_angle_deg) > 1e-3 and not bool(cp.vl["STEER_TORQUE_SENSOR"]["STEER_ANGLE_INITIALIZING"]):
       self.accurate_steer_angle_seen = True
 
-    if self.accurate_steer_angle_seen:
+    if self.CP.flags & ToyotaFlags.ZSS:
+      ret.steeringAngleDeg = self.update_zss_angle(cp, ret.steeringAngleDeg, ret.steeringRateDeg, ret.cruiseState.enabled)
+    elif self.accurate_steer_angle_seen:
       # Offset seems to be invalid for large steering angles and high angle rates
       if abs(ret.steeringAngleDeg) < 90 and abs(ret.steeringRateDeg) < 100 and cp.can_valid:
         self.angle_offset.update(torque_sensor_angle_deg - ret.steeringAngleDeg)
@@ -164,7 +173,6 @@ class CarState(CarStateBase):
 
     pcm_acc_status = cp.vl["PCM_CRUISE"]["CRUISE_STATE"]
     ret.cruiseState.standstill = pcm_acc_status == 7
-    ret.cruiseState.enabled = bool(cp.vl["PCM_CRUISE"]["CRUISE_ACTIVE"])
     ret.cruiseState.nonAdaptive = pcm_acc_status in (1, 2, 3, 4, 5, 6)
 
     ret.genericToggle = bool(cp.vl["LIGHT_STALK"]["AUTO_HIGH_BEAM"])
@@ -201,11 +209,44 @@ class CarState(CarStateBase):
     ret.buttonEvents = buttonEvents
     return ret
 
+  def update_zss_angle(self, cp, stock_angle, steering_rate, cruise_active):
+    if cruise_active and not self.cruise_active_previous:
+      self.zss_angle_offset = None
+      self.zss_mismatches = 0
+    self.cruise_active_previous = cruise_active
+
+    zss_time = cp.ts_nanos["SECONDARY_STEER_ANGLE"]["ZORRO_STEER"]
+    stock_time = cp.ts_nanos["STEER_ANGLE_SENSOR"]["STEER_ANGLE"]
+    if not zss_time or not stock_time or cp.last_nonempty_nanos - min(zss_time, stock_time) > ZSS_MAX_AGE_NS:
+      return stock_angle
+
+    zss_angle = cp.vl["SECONDARY_STEER_ANGLE"]["ZORRO_STEER"]
+    if self.zss_angle_offset is None:
+      # Align to the factory sensor while the wheel is moving slowly and both sensors are reporting.
+      if 1e-3 < abs(stock_angle) < 90 and abs(zss_angle) > 1e-3 and abs(steering_rate) < 100 and cp.can_valid:
+        self.zss_angle_offset = zss_angle - stock_angle
+      else:
+        return stock_angle
+
+    if self.zss_mismatches >= ZSS_MAX_MISMATCHES:
+      return stock_angle
+
+    corrected_angle = zss_angle - self.zss_angle_offset
+    if abs(stock_angle - corrected_angle) > ZSS_MAX_ANGLE_ERROR:
+      if cruise_active and cp.vl_all["SECONDARY_STEER_ANGLE"]["ZORRO_STEER"]:
+        self.zss_mismatches += 1
+      return stock_angle
+
+    return corrected_angle
+
   @staticmethod
   def get_can_parsers(CP):
     pt_messages = [
       ("BLINKERS_STATE", float('nan')),
     ]
+    if CP.flags & ToyotaFlags.ZSS:
+      # Loss of this optional sensor falls back to the factory steering angle.
+      pt_messages.append(("SECONDARY_STEER_ANGLE", float('nan')))
 
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),

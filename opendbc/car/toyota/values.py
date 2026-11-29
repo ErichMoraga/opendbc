@@ -62,6 +62,7 @@ class ToyotaFlags(IntFlag):
   # Detected flags
   HYBRID = 1
   DISABLE_RADAR = 4
+  ZSS = 4096
 
   # Static flags
   TSS2 = 8
